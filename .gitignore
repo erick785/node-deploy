@@ -3,6 +3,7 @@
 /bin/tbnbcli
 /bin/tool
 /bin/bootnode
+/bin/sync_mitigation_geth
 /create-validator/create-validator
 
 .local/
