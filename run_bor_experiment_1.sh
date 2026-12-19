@@ -8,6 +8,9 @@ ROOT_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 BOR_DIR=${BOR_SOURCE_DIR:-"$ROOT_DIR/bor"}
 GO_TOOLCHAIN=${BOR_GO_TOOLCHAIN:-go1.26.10}
 cd "$SCRIPT_DIR"
+. "$SCRIPT_DIR/experiment_setup.sh"
+prepare_go_path
+prepare_python_env
 
 PYTHON="$SCRIPT_DIR/genesis/.venv/bin/python"
 BIN_DIR="$SCRIPT_DIR/.local/bor-bin"
@@ -39,6 +42,7 @@ fi
 if [[ ! -d "$BOR_DIR/.git" && ! -f "$BOR_DIR/.git" ]]; then
     echo "bor source is missing: $BOR_DIR" >&2; exit 2
 fi
+checkout_source_branch "$BOR_DIR" codex/bor-experiment-1
 if [[ ! -x "$PYTHON" ]]; then echo "Python environment is missing: $PYTHON" >&2; exit 2; fi
 if [[ -L "$OUT_DIR" || -L "$STATE_DIR" ]]; then echo "refusing symlink output/runtime directory" >&2; exit 2; fi
 STATE_DIR=$(realpath -m -- "$STATE_DIR")

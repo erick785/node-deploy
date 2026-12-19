@@ -8,6 +8,9 @@ ROOT_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 CORE_GETH_DIR=${CORE_GETH_SOURCE_DIR:-"$ROOT_DIR/core-geth"}
 cd "$SCRIPT_DIR"
 source .env
+. "$SCRIPT_DIR/experiment_setup.sh"
+prepare_go_path
+prepare_python_env
 
 PYTHON="$SCRIPT_DIR/genesis/.venv/bin/python"
 BIN_DIR="$SCRIPT_DIR/.local/core-geth-bin"
@@ -40,6 +43,7 @@ fi
 if [[ ! -d "$CORE_GETH_DIR/.git" && ! -f "$CORE_GETH_DIR/.git" ]]; then
     echo "core-geth source is missing: $CORE_GETH_DIR" >&2; exit 2
 fi
+checkout_source_branch "$CORE_GETH_DIR" main
 if [[ ! -x "$PYTHON" ]]; then echo "Python environment is missing: $PYTHON" >&2; exit 2; fi
 if [[ -L "$OUT_DIR" || -L "$STATE_DIR" ]]; then echo "refusing symlink output/runtime directory" >&2; exit 2; fi
 mkdir -p "$OUT_DIR" "$BIN_DIR"

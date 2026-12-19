@@ -5,11 +5,14 @@ export TZ=UTC
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 cd "$SCRIPT_DIR"
+. "$SCRIPT_DIR/experiment_setup.sh"
+prepare_go_path
+prepare_python_env
 SOURCE_DIR=${RONIN_SOURCE_DIR:-"$ROOT_DIR/ronin"}
 GO_TOOLCHAIN=${RONIN_GO_TOOLCHAIN:-go1.26.8}
 OUT_DIR=${RONIN_EXPERIMENT_1_OUTPUT_DIR:-"$ROOT_DIR/data/ronin_experiment_1"}
 STATE_DIR=${RONIN_EXPERIMENT_1_STATE_DIR:-"$SCRIPT_DIR/.local/ronin_experiment_1"}
-PYTHON=${RONIN_PYTHON:-python3}
+PYTHON="$SCRIPT_DIR/genesis/.venv/bin/python"
 BIN_DIR="$SCRIPT_DIR/.local/ronin-bin"
 DURATION=300
 MAX_PEERS=50
@@ -25,6 +28,7 @@ while (($#)); do
     esac
 done
 [[ "$DURATION" =~ ^[1-9][0-9]*$ ]] && ((DURATION <= 3600)) || { echo 'invalid duration'; exit 2; }
+checkout_source_branch "$SOURCE_DIR" main
 [[ ! -L "$STATE_DIR" && ! -L "$OUT_DIR" ]] || { echo 'symlink directories are not allowed'; exit 2; }
 STATE_DIR=$(realpath -m -- "$STATE_DIR")
 OUT_DIR=$(realpath -m -- "$OUT_DIR")

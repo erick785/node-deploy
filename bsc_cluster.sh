@@ -96,10 +96,22 @@ function reset_genesis() {
         git reset --hard ${GENESIS_COMMIT}
     fi
     if [ "${SKIP_DEPENDENCY_INSTALL:-false}" != true ]; then
-        UV_CACHE_DIR="${workspace}/.cache/uv" uv pip install --python "${pythonBin}" \
+        "${pythonBin}" -m pip install \
             web3==6.11.4 jinja2==3.1.4 typer==0.9.0 click==8.1.7 typing-extensions==4.8.0 \
             'setuptools==70.3.0' 'pyunormalize>=16.0.0'
         npm_config_cache="${workspace}/.cache/npm" npm ci --ignore-scripts
+    fi
+    if [ ! -f lib/forge-std/src/Test.sol ]; then
+        rm -rf lib/forge-std
+        git clone --depth 1 --branch v1.7.3 --no-recurse-submodules \
+            https://github.com/foundry-rs/forge-std lib/forge-std
+        rm -rf lib/forge-std/.git
+    fi
+    if [ ! -f lib/forge-std/lib/ds-test/src/test.sol ]; then
+        mkdir -p lib/forge-std/lib
+        git clone --depth 1 --no-recurse-submodules \
+            https://github.com/dapphub/ds-test lib/forge-std/lib/ds-test
+        rm -rf lib/forge-std/lib/ds-test/.git
     fi
     [ -x "${pythonBin}" ] || { echo "Python environment missing: ${pythonBin}" >&2; exit 1; }
     [ -d node_modules ] || { echo "npm dependencies missing under ${workspace}/genesis/node_modules" >&2; exit 1; }

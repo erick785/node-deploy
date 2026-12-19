@@ -8,6 +8,9 @@ ROOT_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 BSC_DIR=${BSC_SOURCE_DIR:-"$ROOT_DIR/bsc"}
 cd "$SCRIPT_DIR"
 source .env
+. "$SCRIPT_DIR/experiment_setup.sh"
+prepare_go_path
+prepare_python_env
 unset BOOT_ENODE
 
 PYTHON="$SCRIPT_DIR/genesis/.venv/bin/python"
@@ -108,9 +111,9 @@ fi
 if [[ "${BSC_CLUSTER_SIZE:-}" != 1 ]]; then
     echo "Experiment 2 requires BSC_CLUSTER_SIZE=1 in .env" >&2; exit 2
 fi
-if [[ ! -x bin/geth || ! -x bin/bootnode || ! -x "$PYTHON" || ! -d "$BSC_DIR" ]]; then
-    echo "geth, bootnode, Python environment, or BSC source is missing" >&2; exit 2
-fi
+if [[ ! -d "$BSC_DIR" ]]; then echo "BSC source is missing: $BSC_DIR" >&2; exit 2; fi
+checkout_source_branch "$BSC_DIR" experiment/downloader-attack
+build_bsc_binaries "$BSC_DIR"
 if [[ -L "$OUT_DIR" || -L "$STATE_DIR" ]]; then
     echo "refusing symlink experiment output or runtime directory" >&2; exit 2
 fi

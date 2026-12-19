@@ -8,8 +8,11 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 SCROLL_DIR=${SCROLL_GETH_SOURCE_DIR:-"$ROOT_DIR/scroll-geth"}
 cd "$SCRIPT_DIR"
+. "$SCRIPT_DIR/experiment_setup.sh"
+prepare_go_path
+prepare_python_env
 
-PYTHON=${SCROLL_PYTHON:-python3}
+PYTHON="$SCRIPT_DIR/genesis/.venv/bin/python"
 BIN_DIR="$SCRIPT_DIR/.local/scroll-geth-bin"
 OUT_DIR=${SCROLL_EXPERIMENT_1_OUTPUT_DIR:-"$ROOT_DIR/data/scroll_experiment_1"}
 STATE_DIR=${SCROLL_EXPERIMENT_1_STATE_DIR:-.local/scroll_experiment_1}
@@ -42,6 +45,7 @@ OUT_DIR=$(realpath -m -- "$OUT_DIR")
 if [[ ! -d "$SCROLL_DIR/.git" && ! -f "$SCROLL_DIR/.git" ]]; then
     echo "scroll-geth source is missing: $SCROLL_DIR" >&2; exit 2
 fi
+checkout_source_branch "$SCROLL_DIR" develop
 "$PYTHON" - "$ROOT_DIR" "$SCROLL_DIR" "$STATE_DIR" "$OUT_DIR" <<'PY'
 import sys
 from pathlib import Path

@@ -8,6 +8,9 @@ ROOT_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 BSC_DIR=${BSC_SOURCE_DIR:-"$ROOT_DIR/bsc"}
 cd "$SCRIPT_DIR"
 source .env
+. "$SCRIPT_DIR/experiment_setup.sh"
+prepare_go_path
+prepare_python_env
 unset BOOT_ENODE
 
 PYTHON="$SCRIPT_DIR/genesis/.venv/bin/python"
@@ -44,14 +47,9 @@ if [[ "${BSC_CLUSTER_SIZE:-}" != 1 ]]; then
     echo "Experiment 1 requires BSC_CLUSTER_SIZE=1 in .env" >&2
     exit 2
 fi
-if [[ ! -x "$BOOTNODE_BIN" || ! -x "$PYTHON" || ! -d "$BSC_DIR" ]]; then
-    echo "geth, bootnode, Python environment, or BSC source is missing" >&2
-    exit 2
-fi
-if [[ -z "${SYNC_MITIGATION_GETH_BIN:-}" ]]; then
-    mkdir -p "$(dirname "$GETH_BIN")"
-    (cd "$BSC_DIR" && go build -o "$GETH_BIN" ./cmd/geth)
-fi
+if [[ ! -d "$BSC_DIR" ]]; then echo "BSC source is missing: $BSC_DIR" >&2; exit 2; fi
+checkout_source_branch "$BSC_DIR" experiment/sync-mitigation
+build_bsc_binaries "$BSC_DIR"
 if [[ ! -x "$GETH_BIN" ]]; then
     echo "geth binary is missing or not executable: $GETH_BIN" >&2
     exit 2
