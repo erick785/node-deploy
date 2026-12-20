@@ -17,13 +17,17 @@ PYTHON="$SCRIPT_DIR/genesis/.venv/bin/python"
 GETH_BIN=${SYNC_MITIGATION_GETH_BIN:-"$SCRIPT_DIR/bin/geth"}
 BOOTNODE_BIN=${SYNC_MITIGATION_BOOTNODE_BIN:-"$SCRIPT_DIR/bin/bootnode"}
 OUT_DIR=${SYNC_MITIGATION_OUTPUT_DIR:-"$ROOT_DIR/data/sync_mitigation"}
-STATE_DIR=.local/sync_mitigation
+STATE_DIR=${SYNC_MITIGATION_STATE_DIR:-.local/sync_mitigation}
 MANIFEST="$STATE_DIR/peer_manifest.csv"
 COLLECTION_SECONDS=${SYNC_MITIGATION_DURATION:-300}
 TD_OFFSET=${DL_EXP_TD_OFFSET:-10000000}
 VICTIM_MAX_PEERS=50
 VICTIM_DIAL_RATIO=3
 SEEDER="$STATE_DIR/seed-discovery-db"
+SEEDER_BIN="$SEEDER"
+if [[ "$SEEDER_BIN" != /* ]]; then
+    SEEDER_BIN="$SCRIPT_DIR/$SEEDER_BIN"
+fi
 collector_pid=
 run_succeeded=false
 node0_config_backup=
@@ -48,7 +52,7 @@ if [[ "${BSC_CLUSTER_SIZE:-}" != 1 ]]; then
     exit 2
 fi
 if [[ ! -d "$BSC_DIR" ]]; then echo "BSC source is missing: $BSC_DIR" >&2; exit 2; fi
-checkout_source_branch "$BSC_DIR" experiment/sync-mitigation
+checkout_source_branch "$BSC_DIR" "${SYNC_MITIGATION_BSC_BRANCH:-experiment/sync-mitigation}"
 build_bsc_binaries "$BSC_DIR"
 if [[ ! -x "$GETH_BIN" ]]; then
     echo "geth binary is missing or not executable: $GETH_BIN" >&2
@@ -471,9 +475,9 @@ write_node_config "$VICTIM_DIR" "$VICTIM_P2P" "$VICTIM_HTTP" false "$VICTIM_DIAL
     .local/node0/genesis.json > "$VICTIM_DIR/init.log" 2>&1
 (
     cd "$BSC_DIR"
-    go build -o "$SCRIPT_DIR/$SEEDER" "$SCRIPT_DIR/seed_discovery_db.go"
+    go build -o "$SEEDER_BIN" "$SCRIPT_DIR/seed_discovery_db.go"
 )
-"$SEEDER" "$VICTIM_DIR/geth/nodes" "${DB_SEED_URLS[@]}"
+"$SEEDER_BIN" "$VICTIM_DIR/geth/nodes" "${DB_SEED_URLS[@]}"
 
 echo "[experiment-1] Starting victim; peer discovery is seeded only from its nodes DB"
 T0_EPOCH=$(date +%s.%N)

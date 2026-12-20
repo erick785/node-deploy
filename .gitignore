@@ -3,6 +3,7 @@
 /bin/tbnbcli
 /bin/tool
 /bin/bootnode
+/bin/.bsc-source-commit
 /bin/sync_mitigation_geth
 /create-validator/create-validator
 
