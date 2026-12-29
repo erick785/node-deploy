@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the 16-seed (six malicious) plus 34-active-dialer Experiment 1.
+# Run Experiment 1 with the current Bootnode-only Victim discovery topology.
 
 set -euo pipefail
 
@@ -15,13 +15,12 @@ unset BOOT_ENODE
 
 PYTHON="$SCRIPT_DIR/genesis/.venv/bin/python"
 OUT_DIR=${EXPERIMENT_1_OUTPUT_DIR:-"$ROOT_DIR/data/experiment_1"}
-STATE_DIR=.local/experiment_1_v2
+STATE_DIR=${EXPERIMENT_1_STATE_DIR:-.local/experiment_1}
 MANIFEST="$STATE_DIR/peer_manifest.csv"
 COLLECTION_SECONDS=${EXPERIMENT_1_DURATION:-300}
 TD_OFFSET=${DL_EXP_TD_OFFSET:-10000000}
 VICTIM_MAX_PEERS=50
 VICTIM_DIAL_RATIO=3
-SEEDER="$STATE_DIR/seed-discovery-db"
 collector_pid=
 run_succeeded=false
 node0_config_backup=
@@ -50,7 +49,9 @@ if [[ ! -d "$BSC_DIR" ]]; then
     exit 2
 fi
 checkout_source_branch "$BSC_DIR" experiment/downloader-attack
-build_bsc_binaries "$BSC_DIR"
+mkdir -p "$SCRIPT_DIR/bin"
+(cd "$BSC_DIR" && go build -o "$SCRIPT_DIR/bin/geth" ./cmd/geth)
+(cd "$BSC_DIR" && go build -o "$SCRIPT_DIR/bin/bootnode" ./cmd/bootnode)
 
 mkdir -p "$OUT_DIR"
 if [[ -L "$OUT_DIR" ]]; then echo "refusing symlink output directory: $OUT_DIR" >&2; exit 2; fi
@@ -101,15 +102,15 @@ archive_experiment_logs() {
     local archive_dir="$OUT_DIR/logs"
     mkdir -p "$archive_dir"
 
-    if [[ -f .local/bootnode/bootnode.log ]]; then
-        cp -p .local/bootnode/bootnode.log "$archive_dir/bootnode.log"
-    fi
-
     if [[ -d .local/node0 ]]; then
         mkdir -p "$archive_dir/validator"
         while IFS= read -r -d '' source; do
             cp -p "$source" "$archive_dir/validator/${source##*/}"
         done < <(find .local/node0 -maxdepth 1 -type f \( -name 'bsc.log*' -o -name 'bsc-node.log' -o -name 'init.log' \) -print0)
+    fi
+
+    if [[ -f .local/bootnode/bootnode.log ]]; then
+        cp -p .local/bootnode/bootnode.log "$archive_dir/bootnode.log"
     fi
 
     if [[ -d "$STATE_DIR" ]]; then
@@ -133,12 +134,27 @@ archive_experiment_logs() {
         printf 'victim_max_peers=%s\n' "$VICTIM_MAX_PEERS"
         printf 'victim_dial_ratio=%s\n' "$VICTIM_DIAL_RATIO"
         printf 'malicious_td_offset=%s\n' "$TD_OFFSET"
-        printf 'db_malicious=6\n'
-        printf 'db_honest_including_validator=10\n'
+        printf 'bootnode=discovery-only\n'
+        printf 'victim_local_node_database=empty-at-start\n'
+        printf 'victim_static_peers=0\n'
+        printf 'victim_bootnodes=1\n'
+        printf 'db_malicious=0\n'
+        printf 'honest_discovery_nodes=16\n'
+        printf 'honest_discovery_includes_validator=true\n'
+        printf 'honest_discovery_includes_normal_sync=true\n'
+        printf 'additional_honest_discovery_nodes=14\n'
+        printf 'seed_validator_static=true\n'
+        printf 'honest_seeds_discovery=bootnode-v4\n'
+        printf 'victim_static_honest_seeds=0\n'
         printf 'active_malicious=33\n'
+        printf 'active_malicious_dial_retry_ms=200\n'
+        printf 'active_honest_dial_retry_ms=200\n'
         printf 'active_honest=1\n'
+        printf 'active_honest_validator_static=true\n'
+        printf 'active_malicious_validator_static=false\n'
     } > "$archive_dir/run_metadata.txt"
 
+    # The manifest includes the validator, whose log is archived separately.
     expected_nodes=$(awk 'END { print NR - 1 }' "$MANIFEST")
     console_logs=$(find "$archive_dir" -type f -name console.log | wc -l)
     init_logs=$(find "$archive_dir" -type f -name init.log ! -path "$archive_dir/validator/init.log" | wc -l)
@@ -149,7 +165,7 @@ archive_experiment_logs() {
     if [[ ! -s "$archive_dir/chain_reset.log" || ! -s "$archive_dir/bootnode.log" || ! -s "$archive_dir/validator/bsc-node.log" || ! -s "$archive_dir/validator/init.log" ]] \
         || [[ -z "$(find "$archive_dir/victim" -maxdepth 1 -type f -name 'bsc.log*' -print -quit)" ]] \
         || [[ -z "$(find "$archive_dir/normal-sync" -maxdepth 1 -type f -name 'bsc.log*' -print -quit)" ]]; then
-        echo "required Bootnode, validator, victim, or normal-sync log is missing" >&2
+        echo "required validator, victim, or normal-sync log is missing" >&2
         return 1
     fi
 }
@@ -202,7 +218,7 @@ node_height() {
     rpc "$1" eth_blockNumber | "$PYTHON" -c 'import json,sys; print(int(json.load(sys.stdin)["result"],16))'
 }
 
-prepare_validator_discovery() {
+prepare_validator_discovery_mode() {
     "$PYTHON" - .local/node0/config.toml <<'PY'
 import json
 import re
@@ -212,7 +228,7 @@ from pathlib import Path
 path = Path(sys.argv[1])
 lines = path.read_text().splitlines()
 section = ""
-discovery = admin = False
+nodiscover = admin = False
 for i, line in enumerate(lines):
     key = line.strip()
     if key.startswith("[") and key.endswith("]"):
@@ -220,7 +236,7 @@ for i, line in enumerate(lines):
     elif section == "Node.P2P" and re.match(r"^\s*NoDiscovery\s*=", line):
         prefix = line.split("=", 1)[0]
         lines[i] = prefix + "= false"
-        discovery = True
+        nodiscover = True
     elif section == "Node" and re.match(r"^\s*HTTPModules\s*=", line):
         prefix, value = line.split("=", 1)
         modules = json.loads(value.strip())
@@ -228,21 +244,21 @@ for i, line in enumerate(lines):
             modules.append("admin")
         lines[i] = prefix.rstrip() + " = " + json.dumps(modules)
         admin = True
-if not discovery or not admin:
+if not nodiscover or not admin:
     raise SystemExit("unable to enable discovery and admin RPC on validator")
 path.write_text("\n".join(lines) + "\n")
 PY
 }
 
 write_node_config() {
-    local datadir=$1 p2p_port=$2 http_port=$3 nodiscover=$4 dial_ratio=$5 static_json=$6 max_peers=${7:-50}
-    "$PYTHON" - config.toml "$datadir/config.toml" "$p2p_port" "$http_port" "$nodiscover" "$dial_ratio" "$static_json" "$max_peers" <<'PY'
+    local datadir=$1 p2p_port=$2 http_port=$3 nodiscover=$4 dial_ratio=$5 static_json=$6 max_peers=${7:-50} dial_retry_ms=${8:-0}
+    "$PYTHON" - config.toml "$datadir/config.toml" "$p2p_port" "$http_port" "$nodiscover" "$dial_ratio" "$static_json" "$max_peers" "$dial_retry_ms" <<'PY'
 import json
 import re
 import sys
 from pathlib import Path
 
-src, dst, p2p, http, nodiscover, dial_ratio, static_json, max_peers = sys.argv[1:]
+src, dst, p2p, http, nodiscover, dial_ratio, static_json, max_peers, dial_retry_ms = sys.argv[1:]
 content = Path(src).read_text()
 content = re.sub(r"(HTTPPort\s*=\s*)\d+", rf"\g<1>{http}", content)
 content = re.sub(r"(HTTPHost\s*=\s*)\"[^\"]*\"", r'\g<1>"127.0.0.1"', content)
@@ -253,6 +269,7 @@ static_nodes = json.loads(static_json)
 content += f'''\n\n[Node.P2P]
 MaxPeers = {max_peers}
 DialRatio = {dial_ratio}
+DialHistoryExpiration = {int(dial_retry_ms) * 1000000}
 NoDiscovery = {nodiscover.lower()}
 ListenAddr = ":{p2p}"
 StaticNodes = {json.dumps(static_nodes)}
@@ -268,22 +285,26 @@ PY
 
 prepare_peer() {
     local label=$1 cohort=$2 role=$3 datadir=$4 p2p=$5 http=$6 nodiscover=$7 dial_ratio=$8
+    local dial_retry_ms=0
     shift 8
+    [[ "$cohort" == active ]] && dial_retry_ms=200
     local static_json pubkey enode_url peer_id
     static_json=$("$PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@")
     mkdir -p "$datadir/geth"
     openssl rand -hex 32 > "$datadir/geth/nodekey"
-    pubkey=$(./bin/bootnode -nodekey "$datadir/geth/nodekey" -writeaddress)
-    enode_url="enode://${pubkey}@127.0.0.1:${p2p}?discport=${p2p}"
-    peer_id=$("$PYTHON" - "$pubkey" <<'PY'
+    read -r pubkey peer_id < <("$PYTHON" - "$datadir/geth/nodekey" <<'PY'
 import sys
-from Crypto.Hash import keccak
-k = keccak.new(digest_bits=256)
-k.update(bytes.fromhex(sys.argv[1]))
-print(k.hexdigest())
+from pathlib import Path
+from eth_keys import keys
+from eth_utils import keccak
+
+private_key = bytes.fromhex(Path(sys.argv[1]).read_text().strip())
+public_key = keys.PrivateKey(private_key).public_key.to_bytes()
+print(public_key.hex(), keccak(public_key).hex())
 PY
 )
-    write_node_config "$datadir" "$p2p" "$http" "$nodiscover" "$dial_ratio" "$static_json"
+    enode_url="enode://${pubkey}@127.0.0.1:${p2p}?discport=${p2p}"
+    write_node_config "$datadir" "$p2p" "$http" "$nodiscover" "$dial_ratio" "$static_json" 50 "$dial_retry_ms"
     ./bin/geth --datadir "$datadir" init --state.scheme hash --db.engine leveldb \
         .local/node0/genesis.json > "$datadir/init.log" 2>&1
     printf '%s,%s,%s,%s,%s,%s,%s\n' "$peer_id" "$label" "$cohort" "$role" "$enode_url" "$p2p" "$http" >> "$MANIFEST"
@@ -297,9 +318,8 @@ start_peer() {
     local -a attack_env=()
     local -a discovery_args=()
     case "$discovery_mode" in
-        bootnode) discovery_args=(--bootnodes "$BOOT_ENODE" --discovery.v4) ;;
-        discovery) discovery_args=(--discovery.v4) ;;
         nodiscover) discovery_args=(--nodiscover) ;;
+        bootnode) discovery_args=(--bootnodes "$BOOT_ENODE" --discovery.v4) ;;
         *) echo "invalid discovery mode: $discovery_mode" >&2; return 2 ;;
     esac
     if [[ "$experiment_enabled" == true ]]; then
@@ -342,8 +362,8 @@ wait_for_normal_sync() {
     return 1
 }
 
-echo "[experiment-1] Topology: DB seeds 6 malicious + 10 honest; active dialers 33 malicious + 1 honest"
-echo "[experiment-1] Window: ${COLLECTION_SECONDS}s; DB candidates=16; active dialers=34; victim defaults MaxPeers=${VICTIM_MAX_PEERS}, DialRatio=${VICTIM_DIAL_RATIO}"
+echo "[experiment-1] Topology: Bootnode discovery; 16 honest discovery nodes including validator and normal-sync; 33 malicious + 1 honest active dialer"
+echo "[experiment-1] Window: ${COLLECTION_SECONDS}s; active dial retries=200ms; victim MaxPeers=${VICTIM_MAX_PEERS}, DialRatio=${VICTIM_DIAL_RATIO}"
 
 echo "[experiment-1] Stopping any prior runtime and resetting the one-validator chain"
 stop_runtime_nodes
@@ -368,7 +388,7 @@ printf 'peer_id,label,cohort,role,enode,p2p_port,http_port\n' > "$MANIFEST"
 ./start_bootnode.sh
 BOOT_ENODE=$(<.local/bootnode/enode.txt)
 export BOOT_ENODE
-prepare_validator_discovery
+prepare_validator_discovery_mode
 ./bsc_cluster.sh restart
 wait_rpc 8545 eth_blockNumber
 node_info=$(rpc 8545 admin_nodeInfo)
@@ -387,45 +407,34 @@ VICTIM_HTTP=8645
 VICTIM_KEY="$STATE_DIR/victim/geth/nodekey"
 mkdir -p "$(dirname "$VICTIM_KEY")"
 cp keys/victim-nodekey "$VICTIM_KEY"
-victim_pubkey=$(./bin/bootnode -nodekey "$VICTIM_KEY" -writeaddress)
-VICTIM_NODE_ID=$("$PYTHON" - "$victim_pubkey" <<'PY'
+read -r victim_pubkey VICTIM_NODE_ID < <("$PYTHON" - "$VICTIM_KEY" <<'PY'
 import sys
-from Crypto.Hash import keccak
-k = keccak.new(digest_bits=256)
-k.update(bytes.fromhex(sys.argv[1]))
-print(k.hexdigest())
+from pathlib import Path
+from eth_keys import keys
+from eth_utils import keccak
+
+private_key = bytes.fromhex(Path(sys.argv[1]).read_text().strip())
+public_key = keys.PrivateKey(private_key).public_key.to_bytes()
+print(public_key.hex(), keccak(public_key).hex())
 PY
 )
 VICTIM_ENODE="enode://${victim_pubkey}@127.0.0.1:${VICTIM_P2P}?discport=${VICTIM_P2P}"
 
-echo "[experiment-1] Preparing 6 malicious + 9 additional honest DB peers, plus the honest validator"
-DB_SEED_URLS=("$VALIDATOR_ENODE")
+echo "[experiment-1] Preparing 14 additional honest discovery peers with static validator links"
 DB_PEER_PORTS=()
-for index in $(seq 0 5); do
-    label=$(printf 'db-malicious-%02d' "$index")
+DB_HONEST_PORTS=()
+for index in $(seq 0 13); do
+    label=$(printf 'db-honest-%02d' "$index")
     p2p=$((31000 + index))
     http=$((8800 + index))
     dir="$STATE_DIR/db-peers/$label"
-    prepare_peer "$label" db malicious "$dir" "$p2p" "$http" false 3 "$VALIDATOR_ENODE"
-    DB_SEED_URLS+=("$PREPARED_ENODE")
-    DB_PEER_PORTS+=("$http")
-    start_peer "$PREPARED_DIR" "$p2p" "$http" true bootnode
-done
-
-DB_HONEST_PORTS=()
-for index in $(seq 1 9); do
-    label=$(printf 'db-honest-%02d' "$index")
-    p2p=$((31005 + index))
-    http=$((8805 + index))
-    dir="$STATE_DIR/db-peers/$label"
     prepare_peer "$label" db honest "$dir" "$p2p" "$http" false 3 "$VALIDATOR_ENODE"
-    DB_SEED_URLS+=("$PREPARED_ENODE")
     DB_HONEST_PORTS+=("$http")
     DB_PEER_PORTS+=("$http")
     start_peer "$PREPARED_DIR" "$p2p" "$http" false bootnode
 done
 
-echo "[experiment-1] Preparing 33 active malicious + 1 active honest dialer"
+echo "[experiment-1] Preparing 33 malicious dialers to the victim and one honest dialer to validator and victim"
 ACTIVE_EVIL_DIRS=()
 ACTIVE_PEER_PORTS=()
 for index in $(seq 1 33); do
@@ -448,8 +457,8 @@ done
 start_peer "$ACTIVE_HONEST_DIR" 31133 8933 false nodiscover
 
 CONTROL_DIR="$STATE_DIR/normal-sync"
-prepare_peer normal-sync-control control honest "$CONTROL_DIR" 30601 8665 true 3 "$VALIDATOR_ENODE"
-start_peer "$PREPARED_DIR" 30601 8665 false nodiscover
+prepare_peer normal-sync-control control honest "$CONTROL_DIR" 30601 8665 false 3 "$VALIDATOR_ENODE"
+start_peer "$PREPARED_DIR" 30601 8665 false bootnode
 
 wait_rpc 8665 eth_blockNumber
 for port in "${DB_PEER_PORTS[@]}" "${ACTIVE_PEER_PORTS[@]}"; do
@@ -473,25 +482,25 @@ cp .local/node0/hardforkTime.txt "$VICTIM_DIR/hardforkTime.txt"
 write_node_config "$VICTIM_DIR" "$VICTIM_P2P" "$VICTIM_HTTP" false "$VICTIM_DIAL_RATIO" '[]' "$VICTIM_MAX_PEERS"
 ./bin/geth --datadir "$VICTIM_DIR" init --state.scheme hash --db.engine leveldb \
     .local/node0/genesis.json > "$VICTIM_DIR/init.log" 2>&1
-(
-    cd "$BSC_DIR"
-    go build -o "$SCRIPT_DIR/$SEEDER" "$SCRIPT_DIR/seed_discovery_db.go"
-)
-"$SEEDER" "$VICTIM_DIR/geth/nodes" "${DB_SEED_URLS[@]}"
 
-echo "[experiment-1] Starting victim; peer discovery is seeded only from its nodes DB"
+if [[ -e "$VICTIM_DIR/geth/nodes" ]] && find "$VICTIM_DIR/geth/nodes" -mindepth 1 -print -quit | grep -q .; then
+    echo "victim node database must be empty before first start" >&2
+    exit 1
+fi
+
+echo "[experiment-1] Starting victim last with an empty node DB; Bootnode is its only discovery bootstrap"
 T0_EPOCH=$(date +%s.%N)
-EXPERIMENT_1_RUNTIME_DIR="$STATE_DIR" "$PYTHON" ./analyze_experiment_1.py collect \
+EXPERIMENT_1_RUNTIME_DIR="$STATE_DIR" EXPERIMENT_1_OUTPUT_DIR="$OUT_DIR" "$PYTHON" ./analyze_experiment_1.py collect \
     --start-epoch "$T0_EPOCH" --duration "$COLLECTION_SECONDS" --max-peers "$VICTIM_MAX_PEERS" &
 collector_pid=$!
-start_peer "$VICTIM_DIR" "$VICTIM_P2P" "$VICTIM_HTTP" false discovery "$VICTIM_MAX_PEERS"
+start_peer "$VICTIM_DIR" "$VICTIM_P2P" "$VICTIM_HTTP" false bootnode "$VICTIM_MAX_PEERS"
 wait_rpc "$VICTIM_HTTP" eth_blockNumber
 wait "$collector_pid"
 collector_pid=
 
 echo "[experiment-1] Collection complete; stopping nodes and deriving sync timeline"
 stop_runtime_nodes
-EXPERIMENT_1_RUNTIME_DIR="$STATE_DIR" "$PYTHON" ./analyze_experiment_1.py finalize \
+EXPERIMENT_1_RUNTIME_DIR="$STATE_DIR" EXPERIMENT_1_OUTPUT_DIR="$OUT_DIR" "$PYTHON" ./analyze_experiment_1.py finalize \
     --start-epoch "$T0_EPOCH" --duration "$COLLECTION_SECONDS" --out-dir "$OUT_DIR"
 archive_experiment_logs
 run_succeeded=true

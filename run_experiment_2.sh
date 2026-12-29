@@ -32,11 +32,11 @@ if [[ "$EXPERIMENT_KIND" == 3 ]]; then
     GROUP_RATIOS=("total_40" "total_50" "total_60" "total_70")
     GROUP_MALICIOUS=(13 17 20 23)
     GROUP_HONEST=(14 17 20 24)
-    DB_MALICIOUS_BY_GROUP=(6 6 10 10)
-    DB_HONEST_BY_GROUP=(7 10 10 13)
+    DB_MALICIOUS_BY_GROUP=(0 0 0 0)
+    DB_HONEST_BY_GROUP=(13 16 20 23)
 else
-    DB_MALICIOUS=${EXPERIMENT_2_DB_MALICIOUS:-6}
-    DB_HONEST_TOTAL=${EXPERIMENT_2_DB_HONEST_TOTAL:-10}
+    DB_MALICIOUS=0
+    DB_HONEST_TOTAL=16
 fi
 CHILD_PID=
 CURRENT_ATTEMPT_DIR=
@@ -212,11 +212,11 @@ PY
 }
 
 write_node_config() {
-    local datadir=$1 p2p=$2 http=$3 nodiscover=$4 static_json=$5 max_peers=${6:-50}
-    "$PYTHON" - config.toml "$datadir/config.toml" "$p2p" "$http" "$nodiscover" "$static_json" "$max_peers" "$DIAL_RATIO" <<'PY'
+    local datadir=$1 p2p=$2 http=$3 nodiscover=$4 static_json=$5 max_peers=${6:-50} dial_retry_ms=${7:-0}
+    "$PYTHON" - config.toml "$datadir/config.toml" "$p2p" "$http" "$nodiscover" "$static_json" "$max_peers" "$DIAL_RATIO" "$dial_retry_ms" <<'PY'
 import json, re, sys
 from pathlib import Path
-src, dst, p2p, http, nodiscover, static_json, max_peers, dial_ratio = sys.argv[1:]
+src, dst, p2p, http, nodiscover, static_json, max_peers, dial_ratio, dial_retry_ms = sys.argv[1:]
 content = Path(src).read_text()
 content = re.sub(r"(HTTPPort\s*=\s*)\d+", rf"\g<1>{http}", content)
 content = re.sub(r'(HTTPHost\s*=\s*)"[^"]*"', r'\g<1>"127.0.0.1"', content)
@@ -226,6 +226,7 @@ content = re.sub(r"\[Node\.P2P\].*?(?=\n\[|\Z)", "", content, flags=re.S).rstrip
 content += f'''\n\n[Node.P2P]
 MaxPeers = {max_peers}
 DialRatio = {dial_ratio}
+DialHistoryExpiration = {int(dial_retry_ms) * 1000000}
 NoDiscovery = {nodiscover.lower()}
 ListenAddr = ":{p2p}"
 StaticNodes = {json.dumps(json.loads(static_json))}
@@ -241,7 +242,9 @@ PY
 
 prepare_peer() {
     local label=$1 cohort=$2 role=$3 datadir=$4 p2p=$5 http=$6 nodiscover=$7
+    local dial_retry_ms=0
     shift 7
+    [[ "$cohort" == active ]] && dial_retry_ms=200
     local static_json pubkey enode_url peer_id
     static_json=$("$PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@")
     mkdir -p "$datadir/geth"
@@ -256,7 +259,7 @@ k.update(bytes.fromhex(sys.argv[1]))
 print(k.hexdigest())
 PY
 )
-    write_node_config "$datadir" "$p2p" "$http" "$nodiscover" "$static_json"
+    write_node_config "$datadir" "$p2p" "$http" "$nodiscover" "$static_json" "$MAX_PEERS" "$dial_retry_ms"
     ./bin/geth --datadir "$datadir" init --state.scheme hash --db.engine leveldb \
         .local/node0/genesis.json > "$datadir/init.log" 2>&1
     printf '%s,%s,%s,%s,%s,%s,%s\n' "$peer_id" "$label" "$cohort" "$role" "$enode_url" "$p2p" "$http" >> "$MANIFEST"
@@ -341,8 +344,11 @@ metadata = {
     "victim_max_peers": int(max_peers),
     "victim_dial_ratio": int(dial_ratio),
     "malicious_td_offset": int(td_offset),
-    "db_malicious": int(db_malicious),
-    "db_honest_including_validator": int(db_honest_total),
+    "db_malicious": 0,
+    "victim_local_node_database_empty": True,
+    "bootnode_discovery_only": True,
+    "honest_discovery_nodes_including_validator_and_control": int(db_honest_total),
+    "active_dial_retry_ms": 200,
     "active_malicious": int(malicious),
     "active_honest": int(honest),
     "total_candidate_peers": int(db_malicious) + int(db_honest_total) + int(malicious) + int(honest),
@@ -350,6 +356,7 @@ metadata = {
 Path(directory, "run_metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 PY
     local expected_nodes console_logs init_logs
+    # The manifest includes the validator, whose logs are archived separately.
     expected_nodes=$(awk 'END { print NR - 1 }' "$MANIFEST")
     console_logs=$(find "$archive_dir" -type f -name console.log | wc -l)
     init_logs=$(find "$archive_dir" -type f -name init.log ! -path "$archive_dir/validator/init.log" | wc -l)
@@ -369,7 +376,7 @@ PY
 run_trial() {
     local index label p2p http dir entry port active_index=0
     local validator_id validator_enode node_info victim_key victim_pubkey victim_enode control_enode
-    local victim_dir control_dir seeder_count expected_nodes console_logs init_logs
+    local victim_dir control_dir discovery_honest_count expected_discovery_honest expected_nodes console_logs init_logs
     local -a db_seed_urls=() db_peer_ports=() honest_ports=() active_all_ports=()
     local -a active_evil_dirs=() active_honest_dirs=()
 
@@ -414,7 +421,7 @@ PY
 )
     victim_enode="enode://${victim_pubkey}@127.0.0.1:30401?discport=30401"
 
-    db_seed_urls=("$validator_enode")
+    db_seed_urls=()
     for index in $(seq 0 $((DB_MALICIOUS - 1))); do
         label=$(printf 'db-malicious-%02d' "$index")
         p2p=$((31000 + index)); http=$((8800 + index)); dir="$STATE_DIR/db-peers/$label"
@@ -422,8 +429,8 @@ PY
         db_seed_urls+=("$PREPARED_ENODE"); db_peer_ports+=("$http")
         start_peer "$PREPARED_DIR" "$p2p" "$http" true bootnode
     done
-    if ((DB_HONEST_TOTAL > 1)); then
-        for index in $(seq 1 $((DB_HONEST_TOTAL - 1))); do
+    if ((DB_HONEST_TOTAL > 2)); then
+        for index in $(seq 1 $((DB_HONEST_TOTAL - 2))); do
             label=$(printf 'db-honest-%02d' "$index")
             p2p=$((31000 + DB_MALICIOUS + index - 1))
             http=$((8800 + DB_MALICIOUS + index - 1))
@@ -435,9 +442,9 @@ PY
     fi
 
     control_dir="$STATE_DIR/normal-sync"
-    prepare_peer normal-sync-control control honest "$control_dir" 30601 8665 true "$validator_enode"
+    prepare_peer normal-sync-control control honest "$control_dir" 30601 8665 false "$validator_enode"
     control_enode=$PREPARED_ENODE
-    start_peer "$PREPARED_DIR" 30601 8665 false nodiscover
+    start_peer "$PREPARED_DIR" 30601 8665 false bootnode
     wait_rpc 8665 eth_blockNumber
     wait_for_normal_sync 8665
 
@@ -475,23 +482,22 @@ PY
     write_node_config "$victim_dir" 30401 8645 false '[]' "$MAX_PEERS"
     ./bin/geth --datadir "$victim_dir" init --state.scheme hash --db.engine leveldb \
         .local/node0/genesis.json > "$victim_dir/init.log" 2>&1
-    (
-        cd "$BSC_DIR"
-        go build -o "$SCRIPT_DIR/$STATE_DIR/seed-discovery-db" "$SCRIPT_DIR/seed_discovery_db.go"
-    )
-    "$STATE_DIR/seed-discovery-db" "$victim_dir/geth/nodes" "${db_seed_urls[@]}"
-    seeder_count=$("$PYTHON" - "$MANIFEST" <<'PY'
+    if [[ -e "$victim_dir/geth/nodes" ]] && find "$victim_dir/geth/nodes" -mindepth 1 -print -quit | grep -q .; then
+        echo "victim node database must be empty before first start" >&2
+        exit 1
+    fi
+    discovery_honest_count=$("$PYTHON" - "$MANIFEST" <<'PY'
 import csv,sys
 with open(sys.argv[1], newline="") as source:
-    print(sum(1 for row in csv.DictReader(source) if row["cohort"] == "db"))
+    print(sum(1 for row in csv.DictReader(source) if row["cohort"] in ("db", "control") and row["role"] == "honest"))
 PY
 )
-    expected_seed_count=$((DB_MALICIOUS + DB_HONEST_TOTAL))
-    [[ "$seeder_count" == "$expected_seed_count" ]]
-    echo "[$EXPERIMENT_LABEL][$GROUP_ID][$TRIAL] topology ready: active $ACTIVE_MALICIOUS malicious + $ACTIVE_HONEST honest; local seeds $DB_MALICIOUS malicious + $DB_HONEST_TOTAL honest"
+    expected_discovery_honest=$((DB_MALICIOUS + DB_HONEST_TOTAL))
+    [[ "$discovery_honest_count" == "$expected_discovery_honest" ]]
+    echo "[$EXPERIMENT_LABEL][$GROUP_ID][$TRIAL] topology ready: $expected_discovery_honest honest Bootnode-discovered candidates including validator and normal-sync; active $ACTIVE_MALICIOUS malicious + $ACTIVE_HONEST honest; total candidates $((expected_discovery_honest + ACTIVE_MALICIOUS + ACTIVE_HONEST))"
 
     if [[ "$EXPERIMENT_KIND" == 3 && "$DURATION" -le 1 ]]; then
-        start_peer "$victim_dir" 30401 8645 false discovery
+        start_peer "$victim_dir" 30401 8645 false bootnode
         wait_rpc 8645 eth_blockNumber
         wait_for_victim_peers 5
         T0_EPOCH=$(date +%s.%N)
@@ -509,7 +515,7 @@ PY
             --db-malicious "$DB_MALICIOUS" --db-honest-total "$DB_HONEST_TOTAL" \
             --group-id "$GROUP_ID" --ratio "$RATIO" --trial "$TRIAL" --trial-dir "$OUT_ATTEMPT" &
         collector_pid=$!
-        start_peer "$victim_dir" 30401 8645 false discovery
+        start_peer "$victim_dir" 30401 8645 false bootnode
         wait_rpc 8645 eth_blockNumber
     fi
     wait "$collector_pid"
@@ -517,6 +523,7 @@ PY
     stop_runtime_nodes
     archive_experiment_logs
 
+    # The manifest includes the validator, which is archived separately.
     expected_nodes=$(awk 'END { print NR - 1 }' "$MANIFEST")
     console_logs=$(find "$OUT_ATTEMPT/logs" -type f -name console.log | wc -l)
     init_logs=$(find "$OUT_ATTEMPT/logs" -type f -name init.log ! -path "$OUT_ATTEMPT/logs/validator/init.log" | wc -l)
@@ -603,8 +610,10 @@ groups=[
 selected=[groups[int(index)] for index in sys.argv[4:]]
 metadata={"experiment":"experiment_2","created_at_utc":datetime.now(timezone.utc).isoformat(),
           "duration_seconds":int(sys.argv[2]),"planned_trials":int(sys.argv[3]),
-          "victim_max_peers":50,"victim_dial_ratio":3,"db_malicious":6,
-          "db_honest_including_validator":10,"groups":selected}
+          "victim_max_peers":50,"victim_dial_ratio":3,"bootnode_discovery_only":True,
+          "victim_local_node_database_empty":True,"victim_static_peers":0,
+          "honest_discovery_nodes_including_validator_and_control":16,
+          "active_dial_retry_ms":200,"groups":selected}
 Path(sys.argv[1]).write_text(json.dumps(metadata,indent=2)+"\n")
 PY
 fi

@@ -43,7 +43,7 @@ def summarize(args):
                 "trial": int(trial_dir.name.removeprefix("trial_")),
                 "ratio": f"maxpeers_{group['max_peers']}",
                 "db_malicious": group["db_malicious"],
-                "db_honest_including_validator": group["db_honest_including_validator"],
+                "honest_discovery_nodes_including_validator_and_control": group["honest_discovery_nodes_including_validator_and_control"],
                 "active_malicious": group["active_malicious"],
                 "active_honest": group["active_honest"],
                 "total_candidate_peers": group["total_candidate_peers"],

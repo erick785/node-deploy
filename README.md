@@ -72,14 +72,14 @@ Generally, you need to wait for the validator to produce a certain amount of blo
 
 ## Downloader Experiment 1
 
-Experiment 1 uses a one-validator chain, one normal-sync control node, one victim, a Bootnode, and a 50-peer topology. The victim's discovery database contains 6 malicious and 10 honest peers (including the validator); 33 malicious and 1 honest peer actively dial the victim. Set `BSC_CLUSTER_SIZE=1` in `.env`, then run:
+Experiment 1 uses the unified 52-node Bootnode-discovery topology. The 16 honest discovery nodes include the validator and normal-sync control, with 14 additional honest nodes. There are also 33 malicious and one honest active dialer. The victim starts with an empty node database and no static peers. Active dialers retry failed dials every 200 ms. The Bootnode provides discovery only. Set `BSC_CLUSTER_SIZE=1` in `.env`, then run:
 
 ```bash
 ./run_experiment_1.sh
 ./run_experiment_1.sh --duration 20  # short smoke run
 ```
 
-The victim uses the default `MaxPeers=50` and `DialRatio=3`; connection direction is not constrained, and actual connections are recorded. The runner resets and initializes the one-validator chain at the start of every run. It samples for 300 seconds and writes chart CSVs, the reset log, node output logs, a peer manifest, and run metadata under `../data/experiment_1/`. Logs are grouped by node cohort under `logs/`, with validator and Bootnode logs alongside them; internal database files are not archived. It refuses to overwrite an existing successful run; archive that directory before starting another run. Failed runs are cleaned automatically.
+The victim uses `MaxPeers=50` and `DialRatio=3`; actual connections are recorded. The runner resets and initializes the one-validator chain and samples for 300 seconds. Results, reset logs, node logs, peer manifest, and run metadata are saved under `../data/experiment_1/`. The runner refuses to overwrite an existing successful run. Failed-run output is cleaned automatically.
 
 ## Core-geth Downloader Experiment 1
 
@@ -117,7 +117,7 @@ The three CSVs, node logs, genesis and peer manifest are in `../data/bor_experim
 
 ## Downloader Experiment 2
 
-Experiment 2 runs five external malicious-to-honest peer compositions with 10 valid trials per group. Every trial resets the one-validator chain and rebuilds a fresh topology. The active dialers are `12/24`, `18/18`, `30/6`, `40/4`, and `33/1`; the victim's discovery database always has 6 malicious and 10 honest seeds. The default observation window is 300 seconds.
+Experiment 2 runs five external malicious-to-honest peer compositions with 10 valid trials per group. Every trial resets the one-validator chain and rebuilds a fresh topology. The active dialers are `12/24`, `18/18`, `30/6`, `40/4`, and `33/1`. Each round has 16 honest Bootnode-discovered candidates, including the validator and normal-sync control. The victim's node database is empty. The default observation window is 300 seconds.
 
 ```bash
 ./run_experiment_2.sh
@@ -132,12 +132,12 @@ Experiment 3 compares candidate peer pools of 40, 50, 60, and 70, with 10 valid 
 
 | Candidate peers | Local malicious/honest seeds (validator included) | External malicious/honest dialers |
 | ---: | ---: | ---: |
-| 40 | 6 / 7 | 13 / 14 |
-| 50 | 6 / 10 | 17 / 17 |
-| 60 | 10 / 10 | 20 / 20 |
-| 70 | 10 / 13 | 23 / 24 |
+| 40 | 13 honest discovery candidates | 13 / 14 |
+| 50 | 16 honest discovery candidates | 17 / 17 |
+| 60 | 20 honest discovery candidates | 20 / 20 |
+| 70 | 23 honest discovery candidates | 23 / 24 |
 
-The victim keeps `MaxPeers=50` and `DialRatio=3`; 60 and 70 describe the candidate pool, not simultaneous established connections. The default observation is 300 seconds. A trial is an attack success only if the victim remains at genesis height for the entire window.
+Honest discovery candidates include the validator and normal-sync control. The victim starts with an empty node database and discovers peers through the Bootnode. Active dialers use 200 ms failed-dial retry. Victim `MaxPeers` is 40/50/60/70 per group and `DialRatio=3`. The default observation is 300 seconds. A trial is an attack success only if the victim remains at genesis height for the entire window.
 
 ```bash
 ./run_experiment_3.sh
