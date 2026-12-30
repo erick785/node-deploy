@@ -123,7 +123,7 @@ cleanup() {
     if [[ -f "$STATE_DIR/.scroll_runtime" ]]; then
         if [[ "$SUCCESS" != true ]]; then
             echo '[scroll-geth-experiment-1] invalid/incomplete run; key node log tails:' >&2
-            for file in "$STATE_DIR/validator/console.log" "$STATE_DIR/normal-sync/console.log" "$STATE_DIR/victim/console.log" "$STATE_DIR/db-peers/db-malicious-00/console.log" "$STATE_DIR/active-peers/active-malicious-00/console.log"; do
+            for file in "$STATE_DIR/validator/console.log" "$STATE_DIR/normal-sync/console.log" "$STATE_DIR/victim/console.log" "$STATE_DIR/db-peers/db-honest-00/console.log" "$STATE_DIR/active-peers/active-malicious-00/console.log"; do
                 [[ -f "$file" ]] || continue
                 echo "--- $file" >&2
                 tail -n 15 "$file" >&2
@@ -144,12 +144,6 @@ trap 'exit 143' TERM
 rpc() {
     curl -fsS -m 3 -X POST "http://127.0.0.1:$1" -H 'Content-Type: application/json' \
         -d "{\"jsonrpc\":\"2.0\",\"method\":\"$2\",\"params\":[],\"id\":1}"
-}
-add_peer() {
-    local port=$1 enode_url=$2
-    curl -fsS -m 4 -X POST "http://127.0.0.1:$port" -H 'Content-Type: application/json' \
-        -d "{\"jsonrpc\":\"2.0\",\"method\":\"admin_addPeer\",\"params\":[\"$enode_url\"],\"id\":1}" \
-        | "$PYTHON" -c 'import json,sys; result=json.load(sys.stdin); assert result.get("result") is True, result'
 }
 wait_rpc() {
     local port=$1 method=$2 tries=${3:-90}
@@ -177,6 +171,17 @@ write_node_config() {
     :
 }
 
+write_static_config() {
+    local datadir=$1 static_json=$2
+    {
+        printf '[Node.P2P]\n'
+        printf 'MaxPeers = %s\n' "$MAX_PEERS"
+        printf 'DialRatio = %s\n' "$DIAL_RATIO"
+        printf 'NoDiscovery = true\n'
+        printf 'StaticNodes = %s\n' "$static_json"
+    } > "$datadir/config.toml"
+}
+
 prepare_peer() {
     local label=$1 cohort=$2 role=$3 datadir=$4 p2p=$5 http=$6 nodiscover=$7 static_json=$8
     local nodekey="$datadir/geth/nodekey" identity peer_id enode_url
@@ -185,13 +190,16 @@ prepare_peer() {
     identity=$("$IDENTITY_HELPER" "$nodekey" "$p2p")
     read -r peer_id enode_url <<< "$identity"
     "$GETH" --datadir "$datadir" init "$STATE_DIR/genesis.json" > "$datadir/init.log" 2>&1
+    if [[ "$cohort" == active ]]; then
+        write_static_config "$datadir" "$static_json"
+    fi
     printf '%s,%s,%s,%s,%s,%s,%s\n' "$peer_id" "$label" "$cohort" "$role" "$enode_url" "$p2p" "$http" >> "$MANIFEST"
     PREPARED_DIR=$datadir
     PREPARED_ENODE=$enode_url
 }
 
 start_peer() {
-    local datadir=$1 p2p=$2 http=$3 role=$4 discovery_mode=$5
+    local datadir=$1 p2p=$2 http=$3 role=$4 discovery_mode=$5 dial_retry_ms=${6:-0}
     local peer_limit=$MAX_PEERS
     local -a attack_env=() discovery_args=()
     [[ "$datadir" != "$STATE_DIR/validator" ]] || peer_limit=100
@@ -208,7 +216,13 @@ start_peer() {
             SCROLL_DOWNLOADER_EXPERIMENT_TD_OFFSET="$TD_OFFSET")
     fi
     if [[ "$datadir" == "$STATE_DIR/victim" ]]; then
-        attack_env+=(SCROLL_DOWNLOADER_EXPERIMENT_OBSERVE_SYNC=1)
+        attack_env+=(
+            SCROLL_DOWNLOADER_EXPERIMENT_OBSERVE_SYNC=1
+            SCROLL_P2P_PEER_EVENTS=1
+        )
+    fi
+    if [[ "$dial_retry_ms" != "0" ]]; then
+        attack_env+=(SCROLL_P2P_DIAL_HISTORY_MS="$dial_retry_ms")
     fi
     local -a args=(--datadir "$datadir" --nodekey "$datadir/geth/nodekey" --ipcdisable --port "$p2p"
         --http --http.addr 127.0.0.1 --http.port "$http" --http.api eth,net,admin,debug --http.vhosts '*'
@@ -216,7 +230,9 @@ start_peer() {
     if [[ "$datadir" == "$STATE_DIR/validator" ]]; then
         args+=(--unlock "$VALIDATOR_ADDRESS" --password "$PASSWORD_FILE" --allow-insecure-unlock --mine --miner.allowempty --miner.etherbase "$VALIDATOR_ADDRESS")
     fi
-    nohup env "${attack_env[@]}" "$GETH" "${args[@]}" \
+    local -a config_args=()
+    [[ ! -f "$datadir/config.toml" ]] || config_args=(--config "$datadir/config.toml")
+    nohup env "${attack_env[@]}" "$GETH" "${config_args[@]}" "${args[@]}" \
         >> "$datadir/console.log" 2>&1 &
     echo $! > "$datadir/pid"
 }
@@ -298,91 +314,68 @@ read -r VICTIM_NODE_ID VICTIM_ENODE <<< "$VICTIM_IDENTITY"
 printf 'peer_id,label,cohort,role,enode,p2p_port,http_port\n' > "$MANIFEST"
 printf '%s,%s,%s,%s,%s,%s,%s\n' "$VALIDATOR_ID" db-honest-validator db honest "$VALIDATOR_ENODE" 30303 8545 >> "$MANIFEST"
 
-DB_SEED_URLS=("$VALIDATOR_ENODE")
 DB_PEER_PORTS=()
 DB_HONEST_PORTS=(8545)
-for index in $(seq 0 5); do
-    label=$(printf 'db-malicious-%02d' "$index"); p2p=$((31000 + index)); http=$((8800 + index))
-    dir="$STATE_DIR/db-peers/$label"
-    prepare_peer "$label" db malicious "$dir" "$p2p" "$http" false "$("$PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$VALIDATOR_ENODE")"
-    DB_SEED_URLS+=("$PREPARED_ENODE"); DB_PEER_PORTS+=("$http")
-    start_peer "$PREPARED_DIR" "$p2p" "$http" malicious nodiscover
-    wait_rpc "$http" eth_blockNumber
-    add_peer "$http" "$VALIDATOR_ENODE"
-done
-for index in $(seq 1 9); do
-    label=$(printf 'db-honest-%02d' "$index"); p2p=$((31005 + index)); http=$((8805 + index))
+for index in $(seq 0 13); do
+    label=$(printf 'db-honest-%02d' "$index"); p2p=$((31000 + index)); http=$((8800 + index))
     dir="$STATE_DIR/db-peers/$label"
     prepare_peer "$label" db honest "$dir" "$p2p" "$http" false "$("$PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$VALIDATOR_ENODE")"
-    DB_SEED_URLS+=("$PREPARED_ENODE"); DB_PEER_PORTS+=("$http"); DB_HONEST_PORTS+=("$http")
-    start_peer "$PREPARED_DIR" "$p2p" "$http" honest nodiscover
+    DB_PEER_PORTS+=("$http"); DB_HONEST_PORTS+=("$http")
+    start_peer "$PREPARED_DIR" "$p2p" "$http" honest bootnode
     wait_rpc "$http" eth_blockNumber
-    add_peer "$http" "$VALIDATOR_ENODE"
 done
 
 CONTROL_DIR="$STATE_DIR/normal-sync"
-prepare_peer normal-sync-control control honest "$CONTROL_DIR" 30601 8665 true "$("$PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$VALIDATOR_ENODE")"
-CONTROL_ENODE=$PREPARED_ENODE
-start_peer "$PREPARED_DIR" 30601 8665 honest nodiscover
+prepare_peer normal-sync-control control honest "$CONTROL_DIR" 30601 8665 false "$("$PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$VALIDATOR_ENODE")"
+start_peer "$PREPARED_DIR" 30601 8665 honest bootnode
 wait_rpc 8665 eth_blockNumber
-add_peer 8665 "$VALIDATOR_ENODE"
 
 ACTIVE_PEER_PORTS=()
 ACTIVE_EVIL_DIRS=()
-ACTIVE_ENODES=()
 for index in $(seq 1 33); do
     label=$(printf 'active-malicious-%02d' "$index"); p2p=$((31100 + index - 1)); http=$((8900 + index - 1))
     dir="$STATE_DIR/active-peers/$label"
-    prepare_peer "$label" active malicious "$dir" "$p2p" "$http" true '[]'
+    prepare_peer "$label" active malicious "$dir" "$p2p" "$http" true "[\"$VICTIM_ENODE\"]"
     ACTIVE_EVIL_DIRS+=("$PREPARED_DIR:$p2p:$http"); ACTIVE_PEER_PORTS+=("$http")
-    ACTIVE_ENODES+=("$PREPARED_ENODE")
 done
 ACTIVE_HONEST_DIR="$STATE_DIR/active-peers/active-honest-01"
-prepare_peer active-honest-01 active honest "$ACTIVE_HONEST_DIR" 31133 8933 true '[]'
+prepare_peer active-honest-01 active honest "$ACTIVE_HONEST_DIR" 31133 8933 true "[\"$VALIDATOR_ENODE\",\"$VICTIM_ENODE\"]"
 ACTIVE_PEER_PORTS+=(8933)
-ACTIVE_ENODES+=("$PREPARED_ENODE")
 for entry in "${ACTIVE_EVIL_DIRS[@]}"; do
     IFS=: read -r dir p2p http <<< "$entry"
-    start_peer "$dir" "$p2p" "$http" malicious nodiscover
+    start_peer "$dir" "$p2p" "$http" malicious nodiscover 200
     wait_rpc "$http" eth_blockNumber
-    add_peer "$http" "$VALIDATOR_ENODE"
 done
-start_peer "$ACTIVE_HONEST_DIR" 31133 8933 honest nodiscover
+start_peer "$ACTIVE_HONEST_DIR" 31133 8933 honest nodiscover 200
 wait_rpc 8933 eth_blockNumber
-add_peer 8933 "$VALIDATOR_ENODE"
 
 for port in "${DB_PEER_PORTS[@]}" "${ACTIVE_PEER_PORTS[@]}"; do wait_rpc "$port" eth_blockNumber 30; done
 wait_for_normal_sync 8665
-for port in "${DB_PEER_PORTS[@]}" "${ACTIVE_PEER_PORTS[@]}"; do wait_for_normal_sync "$port"; done
+for port in "${DB_HONEST_PORTS[@]}" 8933; do wait_for_normal_sync "$port"; done
 
 VICTIM_DIR="$STATE_DIR/victim"
 mkdir -p "$VICTIM_DIR/geth"
 cp "$VICTIM_KEY" "$VICTIM_DIR/geth/nodekey"
 write_node_config "$VICTIM_DIR" 30401 8645 false '[]'
 "$GETH" --datadir "$VICTIM_DIR" init "$STATE_DIR/genesis.json" > "$VICTIM_DIR/init.log" 2>&1
-SEEDER="$STATE_DIR/seed-discovery-db"
-(cd "$SCROLL_DIR" && go build -o "$SEEDER" "$SCRIPT_DIR/seed_discovery_db_scroll.go")
-"$SEEDER" "$VICTIM_DIR/geth/nodes" "${DB_SEED_URLS[@]}"
 
 {
     printf 'client=scroll-geth\nsource_commit=%s\nchain_id=%s\nconsensus=clique\n' "$SOURCE_COMMIT" "$CHAIN_ID"
     printf 'clique_signer=%s\ngenesis_hash=%s\nvalidator_height_before_victim=%s\n' "$VALIDATOR_ADDRESS" "$GENESIS_HASH" "$VALIDATOR_HEIGHT"
     printf 'victim_max_peers=%s\nvictim_dial_ratio=%s\nmalicious_td_offset=%s\n' "$MAX_PEERS" "$DIAL_RATIO" "$TD_OFFSET"
     printf 'protocol=eth/66\nsync_architecture=geth_td_downloader\n'
-    printf 'db_malicious=6\ndb_honest_including_validator=10\nactive_malicious=33\nactive_honest=1\n'
-} > "$OUT_DIR/logs/run_metadata.txt"
+    printf 'db_malicious=0\ndb_honest_including_validator=15\nactive_malicious=33\nactive_honest=1\n'
+    } > "$OUT_DIR/logs/run_metadata.txt"
 cp -p "$MANIFEST" "$OUT_DIR/logs/peer_manifest.csv"
 
-echo "[scroll-geth-experiment-1] ready: validator=$VALIDATOR_HEIGHT, seeds=6 malicious+10 honest, dialers=33 malicious+1 honest"
+echo "[scroll-geth-experiment-1] ready: validator=$VALIDATOR_HEIGHT, honest discovery=16 (validator+normal-sync+14), dialers=33 malicious+1 honest"
 T0_EPOCH=$(date +%s.%N)
 SCROLL_EXPERIMENT_1_RUNTIME_DIR="$STATE_DIR" "$PYTHON" ./analyze_scroll_experiment_1.py collect \
     --start-epoch "$T0_EPOCH" --duration "$DURATION" --max-peers "$MAX_PEERS" \
     --runtime-dir "$STATE_DIR" --out-dir "$OUT_DIR" --validator-port 8545 --normal-port 8665 --victim-port 8645 &
 COLLECTOR_PID=$!
-start_peer "$VICTIM_DIR" 30401 8645 honest discovery
+start_peer "$VICTIM_DIR" 30401 8645 honest bootnode
 wait_rpc 8645 eth_blockNumber
-for enode_url in "${DB_SEED_URLS[@]}"; do add_peer 8645 "$enode_url"; done
-for index in "${!ACTIVE_PEER_PORTS[@]}"; do add_peer "${ACTIVE_PEER_PORTS[$index]}" "$VICTIM_ENODE"; done
 wait "$COLLECTOR_PID"
 COLLECTOR_PID=
 SCROLL_EXPERIMENT_1_RUNTIME_DIR="$STATE_DIR" "$PYTHON" ./analyze_scroll_experiment_1.py finalize \

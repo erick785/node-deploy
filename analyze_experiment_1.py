@@ -178,6 +178,12 @@ def merge_peer_count_events(out_dir, peer_events):
     counts_path = out_dir / "peer_counts.csv"
     with counts_path.open(newline="") as source:
         snapshot_rows = list(csv.DictReader(source))
+    if peer_events and any("." in str(row.get("elapsed_seconds", "")) for row in snapshot_rows):
+        print(
+            "peer_counts.csv already contains sub-second rows; leaving it unchanged to avoid a duplicate merge",
+            file=sys.stderr,
+        )
+        return {"events": 0, "mismatches": 0}
     if not peer_events:
         if snapshot_rows:
             print(

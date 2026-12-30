@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import re
+import sys
 import time
 from collections import defaultdict, deque
 from datetime import datetime
@@ -19,7 +20,7 @@ ROOT = DEPLOY.parent
 RUNTIME = Path(os.environ.get("RONIN_EXPERIMENT_1_RUNTIME_DIR", DEPLOY / ".local/ronin_experiment_1"))
 RPCS = {"consensus": 8545, "normal_sync": 8665, "victim": 8645}
 LOG_TIME = re.compile(r"(?:t=|\[)(?P<stamp>\d{2}-\d{2}\|\d{2}:\d{2}:\d{2}(?:\.\d+)?|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{4})?)(?:\])?")
-SYNC_EVENT = re.compile(r'(?:msg=")?\[DL-ATTACK-EXP\] (?P<event>sync_candidate|sync_start|sync_end)')
+SYNC_EVENT = re.compile(r'(?:msg=")?\[DL-ATTACK-EXP\] (?P<event>sync_candidate|sync_start|sync_end|p2p_peer_added|p2p_peer_removed)')
 KV = re.compile(r'(?P<key>[A-Za-z][A-Za-z0-9_]*)=(?P<value>"[^"]*"|[^\s]+)')
 
 
@@ -63,6 +64,25 @@ def peer_snapshot(manifest):
             "direction": "inbound" if network.get("inbound") else "outbound",
         }
     return normalized
+
+
+def resolve_peer_id(raw_id, manifest):
+    peer_id = raw_id.lower().removeprefix("0x")
+    if peer_id in manifest:
+        return peer_id
+    candidates = [full_id for full_id in manifest if full_id.startswith(peer_id)] if peer_id else []
+    if len(candidates) != 1:
+        raise SystemExit(f"unmapped or ambiguous peer ID: {peer_id}")
+    return candidates[0]
+
+
+def resolve_p2p_peer_id(raw_id, manifest):
+    """Map a p2p event peer ID but keep unknown peers as unclassified."""
+    peer_id = raw_id.lower().removeprefix("0x")
+    if peer_id in manifest:
+        return peer_id
+    candidates = [full_id for full_id in manifest if full_id.startswith(peer_id)] if peer_id else []
+    return candidates[0] if len(candidates) == 1 else peer_id
 
 
 def collect(args):
@@ -198,10 +218,122 @@ def fields_from_log(line):
     return {item.group("key"): item.group("value").strip('"') for item in KV.finditer(line)}
 
 
+def read_count_rows(path):
+    with Path(path).open(newline="") as source:
+        return list(csv.DictReader(source))
+
+
+def write_count_rows(path, rows):
+    fields = [
+        "elapsed_seconds", "total_peers", "inbound_peers", "outbound_peers",
+        "honest_peers", "malicious_peers", "max_peers",
+    ]
+    with Path(path).open("w", newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({field: row.get(field, "") for field in fields})
+
+
+def merge_peer_count_events(out_dir, peer_events):
+    """Insert sub-second peer add/remove rows into the per-second peer_counts.csv.
+
+    A file that already contains sub-second event rows is left untouched, so
+    re-running finalize is idempotent. Event rows keep the original seven columns.
+    """
+    counts_path = out_dir / "peer_counts.csv"
+    snapshot_rows = read_count_rows(counts_path)
+    if peer_events and any("." in str(row.get("elapsed_seconds", "")) for row in snapshot_rows):
+        print(
+            "peer_counts.csv already contains sub-second rows; leaving it unchanged to avoid a duplicate merge",
+            file=sys.stderr,
+        )
+        return {"events": 0, "mismatches": 0}
+    if not peer_events:
+        return {"events": 0, "mismatches": 0}
+
+    max_peers = ""
+    for row in snapshot_rows:
+        if row.get("max_peers"):
+            max_peers = row["max_peers"]
+            break
+
+    peer_events.sort(key=lambda event: (event["elapsed_seconds"], event["seq"]))
+    live = {}
+    warnings = []
+    mismatches = 0
+    event_rows = []
+    for event in peer_events:
+        peer_id = event["peer_id"]
+        if event["kind"] == "p2p_peer_added":
+            if not peer_id:
+                warnings.append(f"{event['elapsed_seconds']:.3f}s: peer_added event missing peer id")
+            else:
+                live[peer_id] = {
+                    "direction": event["direction"],
+                    "role": event["role"],
+                    "cohort": event["cohort"],
+                }
+        elif peer_id in live:
+            del live[peer_id]
+        else:
+            warnings.append(
+                f"{event['elapsed_seconds']:.3f}s: peer_removed for a peer never added ({peer_id[:12] or 'unknown'})"
+            )
+        total = len(live)
+        inbound = sum(1 for p in live.values() if p["direction"] == "inbound")
+        outbound = sum(1 for p in live.values() if p["direction"] == "outbound")
+        honest = sum(1 for p in live.values() if p["role"] == "honest")
+        malicious = sum(1 for p in live.values() if p["role"] == "malicious")
+        reported = event["peercount"]
+        if reported:
+            try:
+                if int(reported) != total:
+                    mismatches += 1
+                    warnings.append(
+                        f"{event['elapsed_seconds']:.3f}s: node peercount={reported} != reconstructed {total}"
+                    )
+            except ValueError:
+                warnings.append(f"{event['elapsed_seconds']:.3f}s: unparseable peercount={reported!r}")
+        event_rows.append({
+            "elapsed_seconds": f"{event['elapsed_seconds']:.3f}",
+            "total_peers": total,
+            "inbound_peers": inbound,
+            "outbound_peers": outbound,
+            "honest_peers": honest,
+            "malicious_peers": malicious,
+            "max_peers": max_peers,
+        })
+
+    def sort_key(item):
+        try:
+            elapsed = float(item[1]["elapsed_seconds"])
+        except (TypeError, ValueError):
+            elapsed = 0.0
+        return (elapsed, item[0])
+
+    combined = [(0, row) for row in snapshot_rows] + [(1, row) for row in event_rows]
+    combined.sort(key=sort_key)
+    write_count_rows(counts_path, [row for _, row in combined])
+
+    for warning in warnings[:20]:
+        print(f"WARNING peer_counts: {warning}", file=sys.stderr)
+    if len(warnings) > 20:
+        print(f"WARNING peer_counts: ... and {len(warnings) - 20} more", file=sys.stderr)
+    tolerance = max(3, len(peer_events) // 100)
+    if mismatches > tolerance:
+        raise SystemExit(
+            f"peer_counts reconstruction disagrees with node peercount on {mismatches}/{len(peer_events)} "
+            f"events (tolerance {tolerance}); investigate missing log lines before trusting the merged CSV"
+        )
+    return {"events": len(event_rows), "mismatches": mismatches}
+
+
 def finalize(args):
     out_dir = Path(args.out_dir).resolve()
     manifest = read_manifest(Path(args.runtime_dir) / "peer_manifest.csv")
     events = []
+    peer_events = []
     logs = sorted((Path(args.runtime_dir) / "victim").glob("console.log"))
     for log_path in logs:
         if log_path.is_symlink():
@@ -215,24 +347,34 @@ def finalize(args):
                 if elapsed is None:
                     continue
                 values = fields_from_log(line)
-                peer_id = values.get("peer", "").lower().removeprefix("0x")
-                # Some clients log only a peer ID prefix; resolve it when needed.
-                if peer_id not in manifest:
-                    candidates = [full_id for full_id in manifest if full_id.startswith(peer_id)] if peer_id else []
-                    if len(candidates) != 1:
-                        raise SystemExit(f"unmapped or ambiguous sync peer ID: {peer_id}")
-                    peer_id = candidates[0]
+                event_name = match.group("event")
+                if event_name.startswith("p2p_"):
+                    peer_id = resolve_p2p_peer_id(values.get("peer", ""), manifest)
+                else:
+                    peer_id = resolve_peer_id(values.get("peer", ""), manifest)
                 info = manifest.get(peer_id, {})
-                events.append({
-                    "elapsed_seconds": round(elapsed, 3),
-                    "event": match.group("event"),
-                    "peer_id": peer_id,
-                    "peer_label": info.get("label", "unclassified"),
-                    "cohort": info.get("cohort", "unclassified"),
-                    "role": info.get("role", "unclassified"),
-                    "td": values.get("td", ""),
-                    "error": values.get("err", ""),
-                })
+                if event_name.startswith("p2p_"):
+                    peer_events.append({
+                        "elapsed_seconds": round(elapsed, 3),
+                        "seq": len(peer_events),
+                        "kind": match.group("event"),
+                        "peer_id": peer_id,
+                        "direction": values.get("dir", ""),
+                        "peercount": values.get("peercount", ""),
+                        "role": info.get("role", "unclassified"),
+                        "cohort": info.get("cohort", "unclassified"),
+                    })
+                else:
+                    events.append({
+                        "elapsed_seconds": round(elapsed, 3),
+                        "event": match.group("event"),
+                        "peer_id": peer_id,
+                        "peer_label": info.get("label", "unclassified"),
+                        "cohort": info.get("cohort", "unclassified"),
+                        "role": info.get("role", "unclassified"),
+                        "td": values.get("td", ""),
+                        "error": values.get("err", ""),
+                    })
     # Preserve log order on timestamp ties: a start and end may share a millisecond.
     events.sort(key=lambda row: row["elapsed_seconds"])
     starts = defaultdict(deque)
@@ -258,6 +400,8 @@ def finalize(args):
             starts[peer_id].append(attempt)
         elif event["event"] == "sync_end" and starts[peer_id]:
             error = event["error"].strip()
+            if "syncing canceled (requested)" in error.lower():
+                continue
             attempt = starts[peer_id].popleft()
             attempt["sync_end_seconds"] = event["elapsed_seconds"]
             if not error or error.lower() in ("<nil>", "nil"):
@@ -286,7 +430,9 @@ def finalize(args):
         writer.writerows(attempts)
     if not (out_dir / "sync_height.csv").is_file() or not (out_dir / "peer_counts.csv").is_file():
         raise SystemExit("sampling CSVs are missing")
+    merged = merge_peer_count_events(out_dir, peer_events)
     print(f"Wrote {len(attempts)} sync attempts to {out_dir / 'sync_attempts.csv'}")
+    print(f"Merged {merged['events']} p2p peer events into {out_dir / 'peer_counts.csv'}")
 
 
 def main():

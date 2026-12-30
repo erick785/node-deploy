@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ronin Experiment 1: supported Clique single-signer chain, 16 DB seeds + 34 dialers.
+# Ronin Experiment 1: supported Clique single-signer chain, 16 honest discovery nodes + 34 dialers.
 set -euo pipefail
 export TZ=UTC
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -150,12 +150,15 @@ prepare() {
     printf '%s,%s,%s,%s,%s,%s,%s\n' "$(field "$dir" peer_id)" "$label" "$cohort" "$role" "$(field "$dir" enode)" "$p2p" "$http" >> "$MANIFEST"
 }
 start_node() {
-    local dir=$1 type=$2 p2p=$3 http=$4 role=$5 discover=$6
+    local dir=$1 type=$2 p2p=$3 http=$4 role=$5 discover=$6 dial_retry_ms=${7:-0}
     local -a envs=() extra=()
+    envs+=(RONIN_P2P_DISABLE_ENR_FILTER=1)
     if [[ "$role" == malicious ]]; then
         envs+=(RONIN_EXPERIMENT_ENABLED=1 RONIN_EXPERIMENT_NETWORK_ID=1714 RONIN_EXPERIMENT_VICTIM_ID="$VICTIM_ID" RONIN_EXPERIMENT_TD_OFFSET="$TD_OFFSET")
     fi
     [[ "$dir" != "$STATE_DIR/victim" ]] || envs+=(RONIN_EXPERIMENT_OBSERVE_SYNC=1)
+    [[ "$dir" != "$STATE_DIR/victim" ]] || envs+=(RONIN_P2P_PEER_EVENTS=1)
+    [[ "$dial_retry_ms" == "0" ]] || envs+=(RONIN_P2P_DIAL_HISTORY_MS="$dial_retry_ms")
     if [[ "$discover" == no ]]; then extra+=(--nodiscover --bootnodes '');
     elif [[ "$discover" == db ]]; then extra+=(--bootnodes '');
     else extra+=(--bootnodes "$BOOT_ENODE"); fi
@@ -207,6 +210,7 @@ printf 'peer_id,label,cohort,role,enode,p2p_port,http_port\n' > "$MANIFEST"
 "$BIN_DIR/bootnode" -nodekey "$STATE_DIR/bootnode/ronin/nodekey" -addr 127.0.0.1:30301 \
     -netrestrict 127.0.0.0/8 -nat none -verbosity 3 > "$STATE_DIR/bootnode/console.log" 2>&1 &
 echo $! > "$STATE_DIR/bootnode/pid"
+sleep 1
 prepare "$STATE_DIR/validator" db-honest-validator db honest 30303 8545 '[]'
 openssl rand -hex 16 > "$STATE_DIR/password.txt"
 "$BIN_DIR/ronin" --datadir "$STATE_DIR/validator" --lightkdf account import --password "$STATE_DIR/password.txt" "$STATE_DIR/validator/ronin/nodekey" > "$STATE_DIR/validator/account-import.log" 2>&1
@@ -215,48 +219,44 @@ wait_rpc 8545
 for _ in $(seq 1 90); do (( $(height 8545) >= 10 )) && break; sleep 1; done
 (( $(height 8545) >= 10 )) || { echo 'validator did not produce blocks'; exit 1; }
 GENESIS_HASH=$(rpc 8545 eth_getBlockByNumber '["0x0",false]' | "$PYTHON" -c 'import json,sys;print(json.load(sys.stdin)["hash"])')
-DB_SEEDS=("$VALIDATOR_ENODE")
 HONEST_PORTS=(8545)
-for i in $(seq 0 14); do
-    if ((i<6)); then role=malicious; label=$(printf 'db-malicious-%02d' "$i"); else role=honest; label=$(printf 'db-honest-%02d' "$((i-5))"); fi
+for i in $(seq 0 13); do
+    role=honest; label=$(printf 'db-honest-%02d' "$i")
     dir="$STATE_DIR/db-peers/$label"; p2p=$((31000+i)); http=$((8800+i))
     prepare "$dir" "$label" db "$role" "$p2p" "$http" "[\"$VALIDATOR_ENODE\"]"
-    DB_SEEDS+=("$(field "$dir" enode)")
-    [[ "$role" != honest ]] || HONEST_PORTS+=("$http")
+    HONEST_PORTS+=("$http")
     start_node "$dir" en "$p2p" "$http" "$role" yes
 done
 prepare "$STATE_DIR/normal-sync" normal-sync-control control honest 30601 8665 "[\"$VALIDATOR_ENODE\"]"
-CONTROL_ENODE=$(field "$STATE_DIR/normal-sync" enode)
-start_node "$STATE_DIR/normal-sync" en 30601 8665 honest no
+start_node "$STATE_DIR/normal-sync" en 30601 8665 honest yes
 HONEST_PORTS+=(8665 8933)
 for i in $(seq 0 33); do
     role=malicious; label=$(printf 'active-malicious-%02d' "$((i+1))"); static="[\"$VICTIM_ENODE\"]"
-    if ((i==33)); then role=honest; label=active-honest-01; static="[\"$CONTROL_ENODE\",\"$VICTIM_ENODE\"]"; fi
+    if ((i==33)); then role=honest; label=active-honest-01; static="[\"$VALIDATOR_ENODE\",\"$VICTIM_ENODE\"]"; fi
     dir="$STATE_DIR/active-peers/$label"; p2p=$((31100+i)); http=$((8900+i))
     prepare "$dir" "$label" active "$role" "$p2p" "$http" "$static"
-    start_node "$dir" en "$p2p" "$http" "$role" no
+    start_node "$dir" en "$p2p" "$http" "$role" no 200
 done
-for port in 8665 $(seq 8800 8814) $(seq 8900 8933); do wait_rpc "$port"; done
+for port in 8665 $(seq 8800 8813) $(seq 8900 8933); do wait_rpc "$port"; done
 for port in "${HONEST_PORTS[@]}"; do wait_synced "$port"; done
-# Victim has an empty chain and exactly these 16 DB records, no static/trusted peers.
+# Victim has an empty node DB, no static/trusted peers, and only the bootnode for discovery.
 printf '[]\n' > "$STATE_DIR/victim/ronin/static-nodes.json"
 "$BIN_DIR/ronin" --datadir "$STATE_DIR/victim" --log.json init "$STATE_DIR/genesis.json" > "$STATE_DIR/victim/init.log" 2>&1
-"$TOOLS" seed "$STATE_DIR/victim/ronin/nodes" "${DB_SEEDS[@]}" | tee "$OUT_DIR/logs/seed-verification.txt"
 verify_nodes preflight
 {
     printf 'client=ronin\nsource_branch=%s\nsource_commit=%s\ngo_toolchain=%s\n' "$SOURCE_BRANCH" "$SOURCE_COMMIT" "$GO_TOOLCHAIN"
     printf 'chain_id=1714\nconsensus=clique\nvalidators=1\nblock_period_seconds=1\ngenesis_hash=%s\n' "$GENESIS_HASH"
     printf 'victim_max_peers=50\nvictim_dial_ratio=3\nconsensus_scope=local_clique_not_mainnet_dpos\n'
-    printf 'db_malicious=6\ndb_honest_including_validator=10\nactive_malicious=33\nactive_honest=1\nmalicious_td_offset=%s\n' "$TD_OFFSET"
+    printf 'db_malicious=0\ndb_honest_including_validator=15\nactive_malicious=33\nactive_honest=1\nmalicious_td_offset=%s\n' "$TD_OFFSET"
     printf 'validator_height_before_victim=%s\n' "$(height 8545)"
-    sha256sum "$BIN_DIR/ronin" "$BIN_DIR/bootnode" "$BIN_DIR/experiment-tools"
+        sha256sum "$BIN_DIR/ronin" "$BIN_DIR/bootnode" "$BIN_DIR/experiment-tools"
 } > "$OUT_DIR/logs/run_metadata.txt"
 T0_EPOCH=$(date +%s.%N)
 printf 'observation_start_epoch=%s\nobservation_duration_seconds=%s\n' "$T0_EPOCH" "$DURATION" >> "$OUT_DIR/logs/run_metadata.txt"
-echo "[ronin-experiment-1] ready: 16 seeds + 34 dialers; observing ${DURATION}s"
+echo "[ronin-experiment-1] ready: 16 honest discovery nodes + 34 dialers; observing ${DURATION}s"
 "$PYTHON" "$SCRIPT_DIR/analyze_ronin_experiment_1.py" collect --start-epoch "$T0_EPOCH" --duration "$DURATION" --runtime-dir "$STATE_DIR" --out-dir "$OUT_DIR" --max-peers "$MAX_PEERS" &
 COLLECTOR_PID=$!
-start_node "$STATE_DIR/victim" en 30401 8645 honest db
+start_node "$STATE_DIR/victim" en 30401 8645 honest bootnode
 wait_rpc 8645
 wait "$COLLECTOR_PID"
 COLLECTOR_PID=

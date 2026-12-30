@@ -194,7 +194,7 @@ PY
 }
 
 start_peer() {
-    local datadir=$1 p2p=$2 http=$3 role=$4 discovery_mode=$5
+    local datadir=$1 p2p=$2 http=$3 role=$4 discovery_mode=$5 dial_retry_ms=${6:-0}
     local -a attack_env=() discovery_args=()
     case "$discovery_mode" in
         bootnode) discovery_args=(--bootnodes "$BOOT_ENODE") ;;
@@ -209,7 +209,13 @@ start_peer() {
             VIC_GETH_DOWNLOADER_EXPERIMENT_TD_OFFSET="$TD_OFFSET")
     fi
     if [[ "$datadir" == "$STATE_DIR/victim" ]]; then
-        attack_env+=(VIC_GETH_DOWNLOADER_EXPERIMENT_OBSERVE_SYNC=1)
+        attack_env+=(
+            VIC_GETH_DOWNLOADER_EXPERIMENT_OBSERVE_SYNC=1
+            VIC_GETH_P2P_PEER_EVENTS=1
+        )
+    fi
+    if [[ "$dial_retry_ms" != "0" ]]; then
+        attack_env+=(VIC_GETH_P2P_DIAL_HISTORY_MS="$dial_retry_ms")
     fi
     nohup env "${attack_env[@]}" "$GETH" --config "$datadir/config.toml" --datadir "$datadir" \
         --nodekey "$datadir/geth/nodekey" --ipcdisable --port "$p2p" --http --http.addr 127.0.0.1 \
@@ -313,28 +319,19 @@ VICTIM_ENODE="enode://${VICTIM_PUBKEY}@127.0.0.1:30401?discport=30401"
 printf 'peer_id,label,cohort,role,enode,p2p_port,http_port\n' > "$MANIFEST"
 printf '%s,%s,%s,%s,%s,%s,%s\n' "$VALIDATOR_ID" db-honest-validator db honest "$VALIDATOR_ENODE" 30303 8545 >> "$MANIFEST"
 
-DB_SEED_URLS=("$VALIDATOR_ENODE")
 DB_PEER_PORTS=()
 DB_HONEST_PORTS=(8545)
-for index in $(seq 0 5); do
-    label=$(printf 'db-malicious-%02d' "$index"); p2p=$((31000 + index)); http=$((8800 + index))
-    dir="$STATE_DIR/db-peers/$label"
-    prepare_peer "$label" db malicious "$dir" "$p2p" "$http" false "$("$PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$VALIDATOR_ENODE")"
-    DB_SEED_URLS+=("$PREPARED_ENODE"); DB_PEER_PORTS+=("$http")
-    start_peer "$PREPARED_DIR" "$p2p" "$http" malicious bootnode
-done
-for index in $(seq 1 9); do
-    label=$(printf 'db-honest-%02d' "$index"); p2p=$((31005 + index)); http=$((8805 + index))
+for index in $(seq 0 13); do
+    label=$(printf 'db-honest-%02d' "$index"); p2p=$((31000 + index)); http=$((8800 + index))
     dir="$STATE_DIR/db-peers/$label"
     prepare_peer "$label" db honest "$dir" "$p2p" "$http" false "$("$PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$VALIDATOR_ENODE")"
-    DB_SEED_URLS+=("$PREPARED_ENODE"); DB_PEER_PORTS+=("$http"); DB_HONEST_PORTS+=("$http")
+    DB_PEER_PORTS+=("$http"); DB_HONEST_PORTS+=("$http")
     start_peer "$PREPARED_DIR" "$p2p" "$http" honest bootnode
 done
 
 CONTROL_DIR="$STATE_DIR/normal-sync"
-prepare_peer normal-sync-control control honest "$CONTROL_DIR" 30601 8665 true "$("$PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$VALIDATOR_ENODE")"
-CONTROL_ENODE=$PREPARED_ENODE
-start_peer "$PREPARED_DIR" 30601 8665 honest nodiscover
+prepare_peer normal-sync-control control honest "$CONTROL_DIR" 30601 8665 false "$("$PYTHON" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$VALIDATOR_ENODE")"
+start_peer "$PREPARED_DIR" 30601 8665 honest bootnode
 wait_rpc 8665 eth_blockNumber
 
 ACTIVE_PEER_PORTS=()
@@ -346,13 +343,13 @@ for index in $(seq 1 33); do
     ACTIVE_EVIL_DIRS+=("$PREPARED_DIR:$p2p:$http"); ACTIVE_PEER_PORTS+=("$http")
 done
 ACTIVE_HONEST_DIR="$STATE_DIR/active-peers/active-honest-01"
-prepare_peer active-honest-01 active honest "$ACTIVE_HONEST_DIR" 31133 8933 true "[\"$CONTROL_ENODE\",\"$VICTIM_ENODE\"]"
+prepare_peer active-honest-01 active honest "$ACTIVE_HONEST_DIR" 31133 8933 true "[\"$VALIDATOR_ENODE\",\"$VICTIM_ENODE\"]"
 ACTIVE_PEER_PORTS+=(8933)
 for entry in "${ACTIVE_EVIL_DIRS[@]}"; do
     IFS=: read -r dir p2p http <<< "$entry"
-    start_peer "$dir" "$p2p" "$http" malicious nodiscover
+    start_peer "$dir" "$p2p" "$http" malicious nodiscover 200
 done
-start_peer "$ACTIVE_HONEST_DIR" 31133 8933 honest nodiscover
+start_peer "$ACTIVE_HONEST_DIR" 31133 8933 honest nodiscover 200
 
 for port in "${DB_PEER_PORTS[@]}" "${ACTIVE_PEER_PORTS[@]}"; do wait_rpc "$port" eth_blockNumber 30; done
 wait_for_normal_sync 8665
@@ -364,26 +361,23 @@ cp "$VICTIM_KEY" "$VICTIM_DIR/geth/nodekey"
 "$GETH" --datadir "$VICTIM_DIR" dumpconfig > "$VICTIM_DIR/config.toml"
 write_node_config "$VICTIM_DIR" 30401 8645 false '[]'
 "$GETH" --datadir "$VICTIM_DIR" init "$STATE_DIR/genesis.json" > "$VICTIM_DIR/init.log" 2>&1
-SEEDER="$STATE_DIR/seed-discovery-db"
-(cd "$VIC_GETH_DIR" && GOTOOLCHAIN="$GO_TOOLCHAIN" go build -o "$SEEDER" "$SCRIPT_DIR/seed_discovery_db_vic_geth.go")
-"$SEEDER" "$VICTIM_DIR/geth/nodes" "${DB_SEED_URLS[@]}"
 
 {
     printf 'client=vic-geth\nsource_branch=%s\nsource_commit=%s\nclient_sha256=%s\ngo_toolchain=%s\nchain_id=%s\nconsensus=clique\n' "$SOURCE_BRANCH" "$SOURCE_COMMIT" "$CLIENT_SHA256" "$GO_TOOLCHAIN" "$CHAIN_ID"
     printf 'clique_signer=%s\ngenesis_hash=%s\nvalidator_height_before_victim=%s\n' "$VALIDATOR_ADDRESS" "$GENESIS_HASH" "$VALIDATOR_HEIGHT"
     printf 'victim_max_peers=%s\nvictim_dial_ratio=%s\nmalicious_td_offset=%s\n' "$MAX_PEERS" "$DIAL_RATIO" "$TD_OFFSET"
-    printf 'db_malicious=6\ndb_honest_including_validator=10\nactive_malicious=33\nactive_honest=1\n'
-} > "$OUT_DIR/logs/run_metadata.txt"
+    printf 'db_malicious=0\ndb_honest_including_validator=15\nactive_malicious=33\nactive_honest=1\n'
+    } > "$OUT_DIR/logs/run_metadata.txt"
 cp -p "$MANIFEST" "$OUT_DIR/logs/peer_manifest.csv"
 cp -p "$STATE_DIR/genesis.json" "$OUT_DIR/logs/genesis.json"
 
-echo "[vic-geth-experiment-1] ready: validator=$VALIDATOR_HEIGHT, seeds=6 malicious+10 honest, dialers=33 malicious+1 honest"
+echo "[vic-geth-experiment-1] ready: validator=$VALIDATOR_HEIGHT, honest discovery=16 (validator+normal-sync+14), dialers=33 malicious+1 honest"
 T0_EPOCH=$(date +%s.%N)
 VIC_GETH_EXPERIMENT_1_RUNTIME_DIR="$STATE_DIR" "$PYTHON" ./analyze_vic_geth_experiment_1.py collect \
     --start-epoch "$T0_EPOCH" --duration "$DURATION" --max-peers "$MAX_PEERS" \
     --runtime-dir "$STATE_DIR" --out-dir "$OUT_DIR" &
 COLLECTOR_PID=$!
-start_peer "$VICTIM_DIR" 30401 8645 honest discovery
+start_peer "$VICTIM_DIR" 30401 8645 honest bootnode
 wait_rpc 8645 eth_blockNumber
 wait "$COLLECTOR_PID"
 COLLECTOR_PID=
