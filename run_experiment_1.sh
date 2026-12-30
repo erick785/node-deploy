@@ -314,7 +314,7 @@ PY
 }
 
 start_peer() {
-    local datadir=$1 p2p=$2 http=$3 experiment_enabled=${4:-false} discovery_mode=${5:-nodiscover} max_peers=${6:-50}
+    local datadir=$1 p2p=$2 http=$3 experiment_enabled=${4:-false} discovery_mode=${5:-nodiscover} max_peers=${6:-50} peer_events=${7:-false}
     local -a attack_env=()
     local -a discovery_args=()
     case "$discovery_mode" in
@@ -329,6 +329,11 @@ start_peer() {
             BSC_DOWNLOADER_EXPERIMENT_VICTIM_IDS="$VICTIM_NODE_ID"
             BSC_DOWNLOADER_EXPERIMENT_TD_OFFSET="$TD_OFFSET"
         )
+    fi
+    # Record per-connection p2p peer add/remove events (victim only) so the
+    # analyzer can reconstruct sub-second peer count changes at info level.
+    if [[ "$peer_events" == true ]]; then
+        attack_env+=(BSC_P2P_PEER_EVENTS=1)
     fi
     nohup env "${attack_env[@]}" ./bin/geth \
         --config "$datadir/config.toml" --datadir "$datadir" --nodekey "$datadir/geth/nodekey" \
@@ -493,7 +498,7 @@ T0_EPOCH=$(date +%s.%N)
 EXPERIMENT_1_RUNTIME_DIR="$STATE_DIR" EXPERIMENT_1_OUTPUT_DIR="$OUT_DIR" "$PYTHON" ./analyze_experiment_1.py collect \
     --start-epoch "$T0_EPOCH" --duration "$COLLECTION_SECONDS" --max-peers "$VICTIM_MAX_PEERS" &
 collector_pid=$!
-start_peer "$VICTIM_DIR" "$VICTIM_P2P" "$VICTIM_HTTP" false bootnode "$VICTIM_MAX_PEERS"
+start_peer "$VICTIM_DIR" "$VICTIM_P2P" "$VICTIM_HTTP" false bootnode "$VICTIM_MAX_PEERS" true
 wait_rpc "$VICTIM_HTTP" eth_blockNumber
 wait "$collector_pid"
 collector_pid=
